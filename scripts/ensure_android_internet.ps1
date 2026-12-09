@@ -20,11 +20,13 @@ if (-not (Test-Path -Path $resolvedPath)) {
 [xml]$xml = Get-Content -Path $resolvedPath -Raw
 $androidNs = 'http://schemas.android.com/apk/res/android'
 
-$existing = $xml.manifest.'uses-permission' | Where-Object {
+$permissions = @($xml.manifest.GetElementsByTagName('uses-permission'))
+$existing = $permissions | Where-Object {
+    $_ -is [System.Xml.XmlElement] -and
     $_.GetAttribute('name', $androidNs) -eq 'android.permission.INTERNET'
 }
 
-if ($null -ne $existing) {
+if ($null -ne $existing -and @($existing).Count -gt 0) {
     Write-Host 'OK: android.permission.INTERNET is already declared in AndroidManifest.xml.' -ForegroundColor Green
     exit 0
 }
@@ -34,7 +36,7 @@ $nameAttr = $xml.CreateAttribute('android', 'name', $androidNs)
 $nameAttr.Value = 'android.permission.INTERNET'
 $permissionNode.Attributes.Append($nameAttr) | Out-Null
 
-$applicationNode = $xml.manifest.application
+$applicationNode = $xml.manifest.SelectSingleNode('application')
 if ($null -ne $applicationNode) {
     $xml.manifest.InsertBefore($permissionNode, $applicationNode) | Out-Null
 } else {
