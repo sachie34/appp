@@ -1,40 +1,56 @@
 import 'package:flutter/foundation.dart';
 import 'package:hive/hive.dart';
+
 import '../models/drill.dart';
 import '../services/drill_repository.dart';
 
-/// Shared application state managing drill fetching, offline sync status,
-/// search/track filtering, bookmarked routine IDs, and compact card settings.
+/// Application state container managing drills, offline status, filters,
+/// saved routine IDs, and persisted user settings.
 class DrillProvider extends ChangeNotifier {
-  DrillProvider({
-    DrillRepository? repository,
-    Box<dynamic>? savedRoutineBox,
-    Box<dynamic>? settingsBox,
-  })  : _repository = repository ?? DrillRepository(),
-        _savedRoutineBox =
-            savedRoutineBox ?? Hive.box<dynamic>('saved_routine'),
-        _settingsBox = settingsBox ?? Hive.box<dynamic>('settings') {
-    _hydrateFromHive();
-  }
-
   static const String compactModeKey = 'compactMode';
 
   final DrillRepository _repository;
   final Box<dynamic> _savedRoutineBox;
   final Box<dynamic> _settingsBox;
 
-  List<Drill> _drills = <Drill>[];
   bool _isLoading = false;
+  List<Drill> _drills = const <Drill>[];
   bool _isOffline = false;
   DateTime? _lastSync;
   String? _error;
-  Set<int> _savedIds = <int>{};
+  final Set<int> _savedIds = <int>{};
   bool _compactMode = false;
+
   String _searchQuery = '';
   int? _selectedTrack;
 
-  List<Drill> get drills => List<Drill>.unmodifiable(_drills);
+  DrillProvider({
+    required DrillRepository repository,
+    required Box<dynamic> savedRoutineBox,
+    required Box<dynamic> settingsBox,
+  })  : _repository = repository,
+        _savedRoutineBox = savedRoutineBox,
+        _settingsBox = settingsBox {
+    _restorePersistedState();
+  }
+
+  /// Reads saved drill IDs and settings flags from Hive on startup.
+  void _restorePersistedState() {
+    _savedIds.clear();
+    for (final dynamic key in _savedRoutineBox.keys) {
+      if (key is int && _savedRoutineBox.get(key) == true) {
+        _savedIds.add(key);
+      }
+    }
+
+    final dynamic storedCompact = _settingsBox.get(compactModeKey);
+    _compactMode = storedCompact is bool ? storedCompact : false;
+  }
+
+  // --- Public State Getters ---
+
   bool get isLoading => _isLoading;
+  List<Drill> get drills => List<Drill>.unmodifiable(_drills);
   bool get isOffline => _isOffline;
   DateTime? get lastSync => _lastSync;
   String? get error => _error;
@@ -43,81 +59,88 @@ class DrillProvider extends ChangeNotifier {
   String get searchQuery => _searchQuery;
   int? get selectedTrack => _selectedTrack;
 
-  /// Drills filtered by active Routine Track (1-10) and search query.
+  /// Returns all drills filtered by the active search query (title, body, or ID)
+  /// and selected Routine Track (`1`–`10`, or `null` for All).
   List<Drill> get filteredDrills {
+    final String query = _searchQuery.trim().toLowerCase();
+
     return _drills.where((Drill drill) {
-      final matchesTrack =
-          _selectedTrack == null || drill.userId == _selectedTrack;
-      final matchesSearch = drill.matchesQuery(_searchQuery);
-      return matchesTrack && matchesSearch;
-    }).toList();
-  }
-
-  /// Bookmarked drills ordered by drill number.
-  List<Drill> get savedDrills {
-    return _drills.where((Drill drill) => _savedIds.contains(drill.id)).toList();
-  }
-
-  /// Returns true when [id] is bookmarked in `saved_routine`.
-  bool isSaved(int id) => _savedIds.contains(id);
-
-  void _hydrateFromHive() {
-    _compactMode = _settingsBox.get(compactModeKey, defaultValue: false) == true;
-    _lastSync = _repository.getCachedTimestamp();
-
-    final restoredIds = <int>{};
-    for (final dynamic key in _savedRoutineBox.keys) {
-      if (_savedRoutineBox.get(key) == true) {
-        final parsedId = key is int ? key : int.tryParse(key.toString());
-        if (parsedId != null) {
-          restoredIds.add(parsedId);
-        }
+      if (_selectedTrack != null && drill.userId != _selectedTrack) {
+        return false;
       }
-    }
-    _savedIds = restoredIds;
+
+      if (query.isEmpty) {
+        return true;
+      }
+
+      final bool matchesId = drill.id.toString().contains(query);
+      final bool matchesTitle = drill.title.toLowerCase().contains(query);
+      final bool matchesBody = drill.body.toLowerCase().contains(query);
+      return matchesId || matchesTitle || matchesBody;
+    }).toList(growable: false);
   }
 
-  /// Loads drills from API or falls back to Hive cache. Used on launch,
-  /// pull-to-refresh, and Retry actions.
-  Future<void> loadDrills() async {
-    _isLoading = true;
-    _error = null;
-    notifyListeners();
+  /// Returns the subset of loaded drills currently saved in the user's routine.
+  List<Drill> get savedDrills {
+    return _drills
+        .where((Drill drill) => _savedIds.contains(drill.id))
+        .toList(growable: false);
+  }
+
+  // --- Actions ---
+
+  /// Fetches drills from the repository (network first, Hive cache fallback).
+  Future<void> loadDrills({bool showLoadingIndicator = true}) async {
+    if (showLoadingIndicator) {
+      _isLoading = true;
+      _error = null;
+      notifyListeners();
+    } else {
+      _error = null;
+    }
 
     try {
-      final result = await _repository.fetchDrills();
+      final DrillFetchResult result = await _repository.fetchDrills();
       _drills = result.drills;
       _isOffline = result.isOffline;
-      _lastSync = result.savedAt ?? _lastSync;
+      _lastSync = result.lastSync;
       _error = null;
     } catch (e) {
-      _isOffline = false;
-      final rawMessage = e.toString().replaceFirst('Exception: ', '');
-      _error = rawMessage.isEmpty
-          ? 'No internet connection and no saved drill cache available.'
-          : rawMessage;
+      _error = e.toString();
     } finally {
       _isLoading = false;
       notifyListeners();
     }
   }
 
-  /// Alias for [loadDrills] when triggered from an error state Retry button.
-  Future<void> retry() => loadDrills();
+  /// Retries loading drills after an error state.
+  Future<void> retry() => loadDrills(showLoadingIndicator: true);
 
-  /// Updates the search text and notifies listeners.
+  /// Updates the active search filter and notifies listeners.
   void setSearchQuery(String query) {
+    if (_searchQuery == query) return;
     _searchQuery = query;
     notifyListeners();
   }
 
-  /// Updates the selected Routine Track (1-10) or `null` for all tracks.
+  /// Updates the active Routine Track filter (`1`–`10`, or `null` for All).
   void setSelectedTrack(int? track) {
+    if (_selectedTrack == track) return;
     _selectedTrack = track;
     notifyListeners();
   }
 
-  /// Adds or removes [id] in the `saved_routine` Hive box.
+  /// Resets both search and Routine Track filters.
+  void clearFilters() {
+    _searchQuery = '';
+    _selectedTrack = null;
+    notifyListeners();
+  }
+
+  /// Returns whether a drill [id] is bookmarked in `saved_routine`.
+  bool isSaved(int id) => _savedIds.contains(id);
+
+  /// Toggles bookmark state for a drill [id] and persists to `saved_routine`.
   Future<void> toggleSaved(int id) async {
     if (_savedIds.contains(id)) {
       _savedIds.remove(id);
@@ -129,14 +152,15 @@ class DrillProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Updates the compact card preference and persists it to `settings`.
+  /// Persists compact card display mode to the `settings` Hive box.
   Future<void> setCompactMode(bool value) async {
+    if (_compactMode == value) return;
     _compactMode = value;
     await _settingsBox.put(compactModeKey, value);
     notifyListeners();
   }
 
-  /// Clears cached API JSON from `drills_cache`.
+  /// Clears cached API payload from `drills_cache` in Hive.
   Future<void> clearCache() async {
     await _repository.clearCache();
     _lastSync = null;
